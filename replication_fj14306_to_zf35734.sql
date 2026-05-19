@@ -8,9 +8,9 @@
 --
 -- WHAT HAPPENS:
 --   1. Copy all data from UAT to Prod
---   2. Prod users work on cloned copies (read/write) for ~1 month
---   3. UAT stays live with tasks running (source of truth, no double cost)
---   4. At end of month: break replication, Prod takes over fully
+--   2. Prod users validate data (read-only) for 2-3 days
+--   3. Break replication → Prod becomes read/write
+--   4. Resume tasks on Prod, suspend on UAT
 --
 -- WHAT GETS COPIED:
 --   ✓ All databases (includes tasks, streams, pipes, procedures, stages)
@@ -23,10 +23,9 @@
 --   ✗ Warehouses
 --   ✗ Network Policies
 --
--- COST DURING PARALLEL MONTH:
---   - Tasks run ONLY on UAT (1x compute, not 2x)
---   - Clones are zero-copy (no extra storage until data changes)
---   - Replication transfer: delta only (minimal)
+-- DURING THE 2-3 DAY VALIDATION:
+--   - UAT: tasks running, read/write (source of truth)
+--   - Prod: read/query OK, no writes, tasks suspended (no double cost)
 --
 -- ============================================================================
 
@@ -62,54 +61,29 @@ CREATE FAILOVER GROUP MIGRATION_FG
 -- Start the first sync (this copies everything)
 ALTER FAILOVER GROUP MIGRATION_FG REFRESH;
 
--- Check progress (run this until it shows complete)
+-- Check progress (run until complete)
 SELECT phase_name, progress, details
 FROM TABLE(INFORMATION_SCHEMA.REPLICATION_GROUP_REFRESH_PROGRESS('MIGRATION_FG'));
 
 
--- ── A3. VALIDATE (on TARGET: ZF35734) ──
+-- ═══════════════════════════════════════════
+-- PART B: VALIDATE (Day 1-2, on TARGET: ZF35734)
+-- ═══════════════════════════════════════════
+-- Prod is read-only during this window. Users can query freely.
 
 SHOW DATABASES;
 SHOW ROLES;
 SHOW INTEGRATIONS;
--- Spot-check: SELECT COUNT(*) FROM <DB>.<SCHEMA>.<TABLE>;
 
+-- Spot-check row counts
+-- SELECT COUNT(*) FROM <DB>.<SCHEMA>.<TABLE>;
 
--- ── A4. CREATE CLONES FOR PROD USERS (on TARGET: ZF35734) ──
--- Clones are instant, zero-cost, and fully read/write.
--- Replace <DB_NAME> with each replicated database name.
-
-CREATE DATABASE <DB_NAME>_ACTIVE CLONE <DB_NAME>;
-
--- Example:
--- CREATE DATABASE ANALYTICS_DB_ACTIVE CLONE ANALYTICS_DB;
--- CREATE DATABASE SALES_DB_ACTIVE CLONE SALES_DB;
-
-
--- ── A5. GRANT ACCESS TO PROD USERS (on TARGET: ZF35734) ──
-
+-- Grant replicated roles to existing Prod users so they can query
 -- GRANT ROLE <replicated_role> TO USER <existing_prod_user>;
--- GRANT USAGE ON DATABASE <DB_NAME>_ACTIVE TO ROLE <role>;
 
 
 -- ═══════════════════════════════════════════
--- PART B: PARALLEL RUN (~1 month)
--- ═══════════════════════════════════════════
---
---   UAT (FJ14306)              Prod (ZF35734)
---   ─────────────              ──────────────
---   Tasks RUNNING              Tasks SUSPENDED (no cost)
---   Read/Write                 Users work on _ACTIVE clones (read/write)
---   Source of truth            Replicas auto-sync every 60 min
---
--- IF SOMETHING GOES WRONG ON PROD — just re-clone:
---   DROP DATABASE <DB_NAME>_ACTIVE;
---   CREATE DATABASE <DB_NAME>_ACTIVE CLONE <DB_NAME>;
---
-
-
--- ═══════════════════════════════════════════
--- PART C: CUTOVER (End of month)
+-- PART C: CUTOVER (Day 2-3)
 -- ═══════════════════════════════════════════
 
 
@@ -122,13 +96,7 @@ SELECT phase_name, progress, details
 FROM TABLE(INFORMATION_SCHEMA.REPLICATION_GROUP_REFRESH_PROGRESS('MIGRATION_FG'));
 
 
--- ── C2. DROP CLONES (on TARGET: ZF35734) ──
-
-DROP DATABASE <DB_NAME>_ACTIVE;
--- Repeat for each clone
-
-
--- ── C3. BREAK REPLICATION ──
+-- ── C2. BREAK REPLICATION ──
 
 -- On TARGET (ZF35734):
 DROP FAILOVER GROUP MIGRATION_FG;
@@ -136,22 +104,23 @@ DROP FAILOVER GROUP MIGRATION_FG;
 -- On SOURCE (FJ14306):
 DROP FAILOVER GROUP MIGRATION_FG;
 
--- Replicated databases on Prod are now READ/WRITE.
+-- Prod databases are now READ/WRITE.
 
 
--- ── C4. RESUME TASKS ON PROD (on TARGET: ZF35734) ──
+-- ── C3. RESUME TASKS ON PROD (on TARGET: ZF35734) ──
 
 -- SHOW TASKS IN ACCOUNT;
 -- ALTER TASK <db>.<schema>.<task_name> RESUME;
 
 
--- ── C5. STOP TASKS ON UAT (on SOURCE: FJ14306) ──
+-- ── C4. STOP TASKS ON UAT (on SOURCE: FJ14306) ──
 
 -- ALTER TASK <db>.<schema>.<task_name> SUSPEND;
 
 
 -- ═══════════════════════════════════════════
--- DONE. Both accounts are now independent.
--- Prod is live. UAT is a frozen snapshot.
+-- DONE.
+-- Prod is live (read/write, tasks running).
+-- UAT is a frozen snapshot (no tasks, no writes).
 -- Decommission UAT when ready.
 -- ═══════════════════════════════════════════
