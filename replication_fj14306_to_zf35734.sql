@@ -11,7 +11,8 @@
 --   2. Copy all specified databases from UAT to Prod
 --   3. Validate data on Prod (read-only during validation)
 --   4. Drop replication group → Prod becomes read/write
---   5. Both accounts operate independently. No ongoing sync.
+--   5. Resume tasks IMMEDIATELY to avoid data gaps
+--   6. Both accounts operate independently. No ongoing sync.
 --
 -- WHAT GETS COPIED:
 --   ✓ Databases (includes tasks, streams, pipes, procedures, stages, UDFs)
@@ -23,12 +24,6 @@
 --   ✗ SSO / Active Directory config
 --   ✗ Warehouses
 --   ✗ Network Policies
---
--- WHAT YOU NEED TO DO MANUALLY ON PROD AFTER COPY:
---   - Recreate any UAT roles needed on Prod
---   - Grant those roles access to the copied databases
---   - Recreate any integrations (storage, API, notification) if needed
---   - Resume tasks that should run on Prod
 --
 -- ============================================================================
 
@@ -51,12 +46,17 @@ USE ROLE ACCOUNTADMIN;
 
 CREATE REPLICATION GROUP data_copy_group
     OBJECT_TYPES = DATABASES
-    ALLOWED_DATABASES = <db_name_1>, <db_name_2>
+    ALLOWED_DATABASES = <db_name_1>, <db_name_2>, <db_name_3>
     ALLOWED_ACCOUNTS = AAVAS.SNOWFLAKEPROD
     IGNORE EDITION CHECK;
 
--- Replace <db_name_1>, <db_name_2> with the actual database names to copy.
--- Run SHOW DATABASES; to see all available databases on UAT.
+-- To find all databases: SHOW DATABASES;
+-- List every database name comma-separated (no quotes, no paths).
+-- Exclude system DBs: SNOWFLAKE, SNOWFLAKE_SAMPLE_DATA
+--
+-- To ADD more databases later (full list replacement, not append):
+-- ALTER REPLICATION GROUP data_copy_group
+--     SET ALLOWED_DATABASES = DB_1, DB_2, DB_3, NEW_DB_4;
 
 
 -- ═══════════════════════════════════════════
@@ -83,11 +83,8 @@ FROM TABLE(INFORMATION_SCHEMA.REPLICATION_GROUP_REFRESH_PROGRESS('data_copy_grou
 -- ═══════════════════════════════════════════
 -- STEP 5: VALIDATE (run on ZF35734)
 -- ═══════════════════════════════════════════
--- Databases are read-only at this point. Users can query freely.
 
 SHOW DATABASES;
-
--- Spot-check row counts
 -- SELECT COUNT(*) FROM <DB>.<SCHEMA>.<TABLE>;
 
 
@@ -101,40 +98,58 @@ DROP REPLICATION GROUP data_copy_group;
 -- Then on SOURCE (FJ14306):
 DROP REPLICATION GROUP data_copy_group;
 
--- Databases on Prod are now fully READ/WRITE and independent.
+
+-- ═══════════════════════════════════════════
+-- STEP 7: RESUME TASKS ON PROD — DO THIS IMMEDIATELY
+-- ═══════════════════════════════════════════
+-- Tasks arrive SUSPENDED. Resume them RIGHT AFTER breaking replication
+-- to avoid missing incoming data.
+
+-- 7a. Find all tasks
+SHOW TASKS IN ACCOUNT;
+
+-- 7b. Resume root tasks (parent tasks in task graphs)
+-- Tasks must be resumed bottom-up: child tasks first, then root task.
+-- But for standalone tasks, just resume directly:
+ALTER TASK <db>.<schema>.<task_name> RESUME;
+
+-- 7c. To resume ALL tasks in a specific database:
+-- Execute for each task returned by SHOW TASKS:
+-- ALTER TASK <db>.<schema>.<task_name> RESUME;
+
+-- 7d. Verify tasks are running
+SHOW TASKS IN ACCOUNT;
+-- Check STATE column = 'started'
 
 
 -- ═══════════════════════════════════════════
--- STEP 7: POST-COPY MANUAL TASKS (run on ZF35734)
+-- STEP 8: POST-COPY SETUP (run on ZF35734)
 -- ═══════════════════════════════════════════
 
--- 7a. Recreate roles from UAT (if needed)
+-- 8a. Recreate roles from UAT (if needed)
 -- CREATE ROLE <role_name>;
 -- GRANT ROLE <role_name> TO ROLE <parent_role>;
 
--- 7b. Grant access on copied databases to Prod roles/users
+-- 8b. Grant access on copied databases to Prod roles/users
 -- GRANT USAGE ON DATABASE <db> TO ROLE <role_name>;
 -- GRANT USAGE ON ALL SCHEMAS IN DATABASE <db> TO ROLE <role_name>;
 -- GRANT SELECT ON ALL TABLES IN DATABASE <db> TO ROLE <role_name>;
--- GRANT ALL ON ALL TABLES IN DATABASE <db> TO ROLE <role_name>;  -- if read/write needed
 
--- 7c. Recreate integrations if the copied databases depend on them
--- (e.g., storage integrations for external stages, API integrations for external functions)
+-- 8c. Recreate integrations if databases depend on them
 -- CREATE STORAGE INTEGRATION ...
 -- CREATE API INTEGRATION ...
 -- CREATE NOTIFICATION INTEGRATION ...
 
--- 7d. Resume tasks on Prod
--- SHOW TASKS IN ACCOUNT;
--- ALTER TASK <db>.<schema>.<task_name> RESUME;
 
--- 7e. (Optional) Suspend tasks on UAT if no longer needed
--- On SOURCE (FJ14306):
+-- ═══════════════════════════════════════════
+-- STEP 9: SUSPEND TASKS ON UAT (run on FJ14306, when ready)
+-- ═══════════════════════════════════════════
+
 -- ALTER TASK <db>.<schema>.<task_name> SUSPEND;
 
 
 -- ═══════════════════════════════════════════
 -- DONE.
--- Prod (ZF35734) is live and independent.
--- UAT (FJ14306) is unchanged — suspend tasks when ready.
+-- Prod (ZF35734) is live, tasks running, read/write.
+-- UAT (FJ14306) untouched for 1 month, then sunset.
 -- ═══════════════════════════════════════════
